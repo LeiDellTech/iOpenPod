@@ -183,6 +183,10 @@ def _int_field(fields: dict[str, object], key: str) -> int:
         return value
     if isinstance(value, float):
         return round(value)
+    if isinstance(value, str):
+        trimmed = value.strip()
+        if trimmed.isdigit():
+            return int(trimmed)
     return 0
 
 
@@ -388,7 +392,7 @@ class NeteaseNcmPlugin:
             )
             checkpoint()
             return apply_enrichment_to_audio_file(prepared_path, enrichment)
-        except Exception as error:  # noqa: BLE001
+        except Exception as error:
             logger.warning(
                 "Online metadata enrichment skipped for %s: %s",
                 captured_source,
@@ -401,9 +405,7 @@ def _find_decrypted_output(directory: Path, *, exclude: set[str]) -> Path | None
     candidates = sorted(
         entry
         for entry in directory.iterdir()
-        if entry.is_file()
-        and entry.name not in exclude
-        and entry.stat().st_size > 0
+        if entry.is_file() and entry.name not in exclude and entry.stat().st_size > 0
     )
     if not candidates:
         return None

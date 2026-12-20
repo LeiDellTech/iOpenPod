@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from iOpenPod.app.media.transcoding import TranscodeSettings
 
 _CACHE_SCHEMA_VERSION = 1
+_ONLINE_ENRICHMENT_CACHE_VERSION = 2
 _INDEX_FILENAME = "index.json"
 _HASH_CHUNK_SIZE = 1024 * 1024
 _SAFE_SUFFIX_RE = re.compile(r"\.[a-z0-9]{1,8}")
@@ -83,6 +84,9 @@ def build_conversion_cache_key(
         "source_sha256": source_sha256,
         "plugin_id": plugin_id,
         "online_enrichment": online_enrichment,
+        "online_enrichment_version": (
+            _ONLINE_ENRICHMENT_CACHE_VERSION if online_enrichment else 0
+        ),
         "audio_capabilities": asdict(profile.capabilities.audio),
         "video_capabilities": asdict(profile.capabilities.video),
         "settings": {

@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
+import time
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -36,9 +39,116 @@ HttpFetcher = Callable[[str, float, int], bytes]
 _DEFAULT_TIMEOUT_SECONDS = 5.0
 _MAX_API_BYTES = 256 * 1024
 _MAX_COVER_BYTES = 5 * 1024 * 1024
+_MAX_COVER_CACHE_ENTRIES = 64
+_MAX_COVER_CACHE_BYTES = 64 * 1024 * 1024
+_MUSICBRAINZ_MIN_INTERVAL_SECONDS = 1.1
 _USER_AGENT = "iOpenPod/2.0 (+https://github.com/TheRealSavi/iOpenPod)"
 _LRC_TIMESTAMP_RE = re.compile(r"\[(?:\d{1,3}:\d{2}(?:\.\d{1,3})?)\]")
 _LRC_META_TAG_RE = re.compile(r"^\[(?:ti|ar|al|by|offset|re|ve):.*\]$", re.IGNORECASE)
+_MUSICBRAINZ_RATE_LOCK = threading.Lock()
+_last_musicbrainz_request_at = 0.0
+
+
+class _CoverArtCache:
+    """Thread-safe bounded LRU cache with single-flight deduplication per cover URL."""
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = _MAX_COVER_CACHE_ENTRIES,
+        max_bytes: int = _MAX_COVER_CACHE_BYTES,
+    ) -> None:
+        self._max_entries = max_entries
+        self._max_bytes = max_bytes
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
+        self._total_bytes = 0
+        self._inflight: dict[str, threading.Event] = {}
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._total_bytes = 0
+
+    def get_or_fetch(
+        self,
+        cover_url: str,
+        *,
+        fetch_url: HttpFetcher,
+        timeout: float,
+    ) -> tuple[bytes | None, str]:
+        with self._lock:
+            cached = self._entries.get(cover_url)
+            if cached is not None:
+                self._entries.move_to_end(cover_url)
+                return cached
+            inflight_event = self._inflight.get(cover_url)
+            if inflight_event is None:
+                own_event = threading.Event()
+                self._inflight[cover_url] = own_event
+            else:
+                own_event = None
+
+        if inflight_event is not None:
+            inflight_event.wait()
+            with self._lock:
+                cached = self._entries.get(cover_url)
+                if cached is not None:
+                    self._entries.move_to_end(cover_url)
+                    return cached
+                return None, ""
+
+        cover_data: bytes | None = None
+        cover_mime = ""
+        try:
+            raw_image = fetch_url(cover_url, timeout, _MAX_COVER_BYTES)
+            detected_mime = detect_image_mime(raw_image)
+            if detected_mime:
+                cover_data = raw_image
+                cover_mime = detected_mime
+            else:
+                logger.warning(
+                    "Ignored online cover art from %s: unsupported image format",
+                    cover_url,
+                )
+        except Exception as error:
+            logger.warning(
+                "Online cover art download failed for %s: %s",
+                cover_url,
+                error,
+            )
+        finally:
+            with self._lock:
+                if cover_data is not None and cover_mime:
+                    self._store_locked(cover_url, cover_data, cover_mime)
+                self._inflight.pop(cover_url, None)
+                if own_event is not None:
+                    own_event.set()
+        return cover_data, cover_mime
+
+    def _store_locked(self, cover_url: str, data: bytes, mime: str) -> None:
+        size = len(data)
+        if size > self._max_bytes:
+            return
+        previous = self._entries.pop(cover_url, None)
+        if previous is not None:
+            self._total_bytes -= len(previous[0])
+        self._entries[cover_url] = (data, mime)
+        self._total_bytes += size
+        while (
+            len(self._entries) > self._max_entries
+            or self._total_bytes > self._max_bytes
+        ):
+            _, evicted = self._entries.popitem(last=False)
+            self._total_bytes -= len(evicted[0])
+
+
+_ONLINE_COVER_CACHE = _CoverArtCache()
+
+
+def clear_online_cover_cache() -> None:
+    """Clear the process-local online album cover cache."""
+    _ONLINE_COVER_CACHE.clear()
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,12 +273,25 @@ def _fetch_json(
     try:
         payload = fetch_url(url, timeout, _MAX_API_BYTES)
         decoded = json.loads(payload.decode("utf-8"))
-    except Exception as error:  # noqa: BLE001
+    except Exception as error:
         logger.warning("Online enrichment request failed for %s: %s", url, error)
         return None
     if not isinstance(decoded, dict):
         return None
     return cast("dict[str, object]", decoded)
+
+
+def _pace_musicbrainz_request() -> None:
+    """Serialize live MusicBrainz calls to respect its 1 req/sec rate limit."""
+    global _last_musicbrainz_request_at
+    with _MUSICBRAINZ_RATE_LOCK:
+        now = time.monotonic()
+        wait_seconds = _MUSICBRAINZ_MIN_INTERVAL_SECONDS - (
+            now - _last_musicbrainz_request_at
+        )
+        if wait_seconds > 0:
+            time.sleep(wait_seconds)
+        _last_musicbrainz_request_at = time.monotonic()
 
 
 def _fetch_musicbrainz_fallback(
@@ -181,6 +304,8 @@ def _fetch_musicbrainz_fallback(
     """Return (year, track_number, total_tracks, album_artist) from MusicBrainz."""
     if not title or not artist:
         return 0, 0, 0, ""
+    if fetch_url is default_http_fetch:
+        _pace_musicbrainz_request()
     query = urllib.parse.quote(f'recording:"{title}" AND artist:"{artist}"')
     url = f"https://musicbrainz.org/ws/2/recording/?query={query}&fmt=json&limit=1"
     payload = _fetch_json(url, fetch_url=fetch_url, timeout=timeout)
@@ -285,7 +410,11 @@ def fetch_netease_online_enrichment(
         if isinstance(lrc, dict) and isinstance(lrc.get("lyric"), str):
             lyrics = strip_lrc_timestamps(lrc["lyric"])
 
-    if not (year and track_number and album_artist) and metadata.title and metadata.artist:
+    if (
+        not (year and track_number and album_artist)
+        and metadata.title
+        and metadata.artist
+    ):
         mb_year, mb_track, mb_total, mb_album_artist = _fetch_musicbrainz_fallback(
             metadata.title,
             metadata.artist,
@@ -300,23 +429,11 @@ def fetch_netease_online_enrichment(
     cover_data: bytes | None = None
     cover_mime = ""
     if need_cover and cover_url:
-        try:
-            raw_image = fetch_url(cover_url, timeout, _MAX_COVER_BYTES)
-            detected_mime = detect_image_mime(raw_image)
-            if detected_mime:
-                cover_data = raw_image
-                cover_mime = detected_mime
-            else:
-                logger.warning(
-                    "Ignored online cover art from %s: unsupported image format",
-                    cover_url,
-                )
-        except Exception as error:  # noqa: BLE001
-            logger.warning(
-                "Online cover art download failed for %s: %s",
-                cover_url,
-                error,
-            )
+        cover_data, cover_mime = _ONLINE_COVER_CACHE.get_or_fetch(
+            cover_url,
+            fetch_url=fetch_url,
+            timeout=timeout,
+        )
 
     return OnlineEnrichmentData(
         lyrics=lyrics,

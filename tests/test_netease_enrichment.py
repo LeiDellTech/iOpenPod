@@ -6,10 +6,12 @@ import base64
 import io
 import json
 import struct
+import threading
 import zlib
 from typing import TYPE_CHECKING, Any
 
 import mutagen.id3 as id3_frames
+import pytest
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
 from mutagen.id3 import ID3
@@ -22,6 +24,7 @@ from iOpenPod.app.plugins.netease_enrichment import (
     OnlineEnrichmentData,
     apply_enrichment_to_audio_file,
     audio_file_has_embedded_cover,
+    clear_online_cover_cache,
     fetch_netease_online_enrichment,
     is_valid_http_url,
     strip_lrc_timestamps,
@@ -38,6 +41,11 @@ _ID3_FRAMES: Any = id3_frames
 _NCM_META_KEY = bytes.fromhex("2331346C6A6B5F215C5D2630553C2728")
 _FAKE_JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 32
 _FAKE_PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+
+@pytest.fixture(autouse=True)
+def _reset_online_cover_cache() -> None:
+    clear_online_cover_cache()
 
 
 def _build_ncm_bytes(
@@ -89,6 +97,22 @@ def test_parse_ncm_header_retains_music_id_and_album_pic() -> None:
     parsed = parse_ncm_header(io.BytesIO(raw), fallback_title="fallback")
     assert parsed.external_track_id == "186016"
     assert parsed.cover_url == "https://p1.music.126.net/example/cover.jpg"
+
+    # String-encoded numeric musicId values (common in newer NetEase .ncm files)
+    # must also be parsed.
+    string_id_raw = _build_ncm_bytes(
+        {
+            "musicId": "2106374692",
+            "musicName": "细雨轻声",
+            "artist": [["小霞", 1192056]],
+            "album": "小霞3.0",
+            "duration": "293466",
+            "format": "mp3",
+        }
+    )
+    parsed_str = parse_ncm_header(io.BytesIO(string_id_raw), fallback_title="fallback")
+    assert parsed_str.external_track_id == "2106374692"
+    assert parsed_str.length_ms == 293466
 
     # Non-HTTP schemes are rejected.
     bad_raw = _build_ncm_bytes(
@@ -324,3 +348,87 @@ def test_conversion_cache_key_changes_when_online_enrichment_toggles() -> None:
         online_enrichment=True,
     )
     assert key_off != key_on
+
+
+def test_online_cover_cache_deduplicates_sequential_and_concurrent_fetches() -> None:
+    cover_url = "https://p1.music.126.net/shared-album/cover.jpg"
+    cover_fetch_count = 0
+    count_lock = threading.Lock()
+    fetch_started = threading.Event()
+    allow_finish = threading.Event()
+
+    def _mock_fetch(url: str, timeout: float, max_bytes: int) -> bytes:
+        nonlocal cover_fetch_count
+        del timeout, max_bytes
+        if url == cover_url:
+            with count_lock:
+                cover_fetch_count += 1
+            fetch_started.set()
+            assert allow_finish.wait(timeout=5.0)
+            return _FAKE_JPEG
+        if "api/song/detail" in url:
+            return json.dumps(
+                {
+                    "songs": [
+                        {
+                            "no": 1,
+                            "album": {
+                                "publishTime": 1700000000000,
+                                "size": 10,
+                                "artists": [{"name": "Artist"}],
+                            },
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+        if "api/song/lyric" in url:
+            return json.dumps({"lrc": {"lyric": ""}}).encode("utf-8")
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    metadata = PluginTrackMetadata(
+        title="Track",
+        artist="Artist",
+        album="Album",
+        external_track_id="1001",
+        cover_url=cover_url,
+    )
+
+    results: list[OnlineEnrichmentData] = []
+    errors: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            results.append(
+                fetch_netease_online_enrichment(
+                    metadata,
+                    need_cover=True,
+                    fetch_url=_mock_fetch,
+                )
+            )
+        except BaseException as error:  # pragma: no cover - test failure guard
+            errors.append(error)
+
+    threads = [threading.Thread(target=_worker) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    assert fetch_started.wait(timeout=5.0)
+    allow_finish.set()
+    for thread in threads:
+        thread.join(timeout=5.0)
+
+    assert not errors
+    assert len(results) == 4
+    assert cover_fetch_count == 1
+    for item in results:
+        assert item.cover_data == _FAKE_JPEG
+        assert item.cover_mime == "image/jpeg"
+
+    # Sequential track on the same album reuses the cached cover without another download.
+    next_track = fetch_netease_online_enrichment(
+        metadata,
+        need_cover=True,
+        fetch_url=_mock_fetch,
+    )
+    assert cover_fetch_count == 1
+    assert next_track.cover_data == _FAKE_JPEG
+    assert next_track.cover_mime == "image/jpeg"
